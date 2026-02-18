@@ -1,83 +1,95 @@
 import json
+import asyncio
 from langgraph.graph import StateGraph, END
 from src.core.llm_factory import get_llm
 from src.core.graph_store import SchemaGraph
+from src.rag.vector_store import VectorStoreService
+from src.rag.value_store import ValueStore
+from src.rag.hybrid_search import HybridRetriever
+from src.rag.schema_loader import SchemaLoader
 from src.agent.mcp_client import load_mcp_tools
-from src.agent.prompts import SQL_GEN_PROMPT, REFLECT_PROMPT
 from src.agent.state import AgentState
+from src.logger import setup_logger
+
+logger = setup_logger("agent_graph")
 
 async def build_agent_graph():
     llm = get_llm()
     tools = await load_mcp_tools()
     
-    # Initialize Graph (In real app, load this from DB)
-    schema_tool = next(t for t in tools if t.name == "get_schema_metadata")
-    schema_json = json.loads(schema_tool.invoke({}))
+    # 1. Init Knowledge Graph
+    schema_tool = next(t for t in tools if t.name == "get_schema_json")
+    schema_meta = json.loads(schema_tool.invoke({}))
     kg = SchemaGraph()
-    kg.build_from_schema(schema_json)
-
+    kg.build_from_schema(schema_meta)
+    
+    # 2. Init Hybrid RAG
+    loader = SchemaLoader()
+    docs_txt, metadatas = loader.get_schema_docs()
+    
+    vs_service = VectorStoreService()
+    vectorstore = vs_service.load_vector_store()
+    
+    hybrid_retriever = HybridRetriever(vectorstore, docs_txt, metadatas)
+    
     def retrieve(state):
-        # 1. Retrieve Schema (Mocked for brevity, usually Hybrid Search here)
-        return {
-            "schema_context": str(schema_json), 
-            "trace": ["Retrieved Schema Metadata"]
-        }
-
-    def plan_path(state):
-        # 2. Use Knowledge Graph
-        # Simplified: finding path between 'orders' and 'users' based on query keywords
-        # In prod, use LLM to extract entities first
-        path = kg.get_shortest_join_path("orders", "users")
-        return {
-            "graph_path": path,
-            "trace": [f"Knowledge Graph Path: {path}"]
-        }
+        q = state['question']
+        logs = []
+        
+        # Step 0: Value Check
+        val_store = ValueStore()
+        potential_entities = [w for w in q.split() if w[0].isupper()] 
+        for entity in potential_entities:
+            corrected = val_store.correct_entity(entity)
+            if corrected and corrected != entity:
+                q = q.replace(entity, corrected)
+                logs.append(f"Corrected '{entity}' -> '{corrected}'")
+        
+        # Step 1: Hybrid Search
+        docs = hybrid_retriever.search(q, top_k=3)
+        relevant_tables = [d.metadata['table_name'] for d in docs]
+        
+        # Step 2: Pathfinding
+        path = []
+        if len(relevant_tables) >= 2:
+            path = kg.get_shortest_join_path(relevant_tables[0], relevant_tables[-1])
+            
+        return {"question": q, "schema_context": str(docs), "graph_path": path, "trace": logs + [f"Path: {path}"]}
 
     def generate(state):
-        prompt = SQL_GEN_PROMPT.format(
-            schema=state['schema_context'], 
-            graph_path=state['graph_path'],
-            question=state['question']
-        )
-        response = llm.invoke(prompt)
-        return {"sql_query": response.content.strip(), "trace": ["Generated SQL"]}
+        prompt = f"""You are a SQL Expert.
+        Schema: {state['schema_context']}
+        Join Path: {state['graph_path']}
+        Question: {state['question']}
+        Return ONLY valid SQL."""
+        res = llm.invoke(prompt)
+        sql = res.content.strip().replace("```sql", "").replace("```", "")
+        return {"sql_query": sql, "trace": ["Generated SQL"]}
 
     def execute(state):
-        exec_tool = next(t for t in tools if t.name == "execute_sql_query")
-        result = exec_tool.invoke({"query": state['sql_query']})
-        
-        if "Database Error" in result:
-            return {"error": result, "trace": [f"Error: {result}"]}
-        return {"data_result": result, "error": None, "trace": ["Execution Successful"]}
+        tool = next(t for t in tools if t.name == "execute_sql")
+        res = tool.invoke({"query": state['sql_query']})
+        if "Error" in res: return {"error": res, "trace": [f"Failed: {res}"]}
+        return {"data_result": res, "error": None, "trace": ["Executed SQL"]}
 
     def reflect(state):
-        prompt = REFLECT_PROMPT.format(query=state['sql_query'], error=state['error'])
-        response = llm.invoke(prompt)
-        return {
-            "sql_query": response.content.strip(),
-            "retries": state['retries'] + 1,
-            "trace": ["Self-Corrected SQL"]
-        }
+        prompt = f"Fix this SQL error: {state['error']}\nQuery: {state['sql_query']}"
+        res = llm.invoke(prompt)
+        sql = res.content.strip().replace("```sql", "").replace("```", "")
+        return {"sql_query": sql, "retries": state['retries']+1, "trace": ["Self-Corrected"]}
 
-    # Workflow
     workflow = StateGraph(AgentState)
     workflow.add_node("retrieve", retrieve)
-    workflow.add_node("plan", plan_path)
     workflow.add_node("generate", generate)
     workflow.add_node("execute", execute)
     workflow.add_node("reflect", reflect)
-
+    
     workflow.set_entry_point("retrieve")
-    workflow.add_edge("retrieve", "plan")
-    workflow.add_edge("plan", "generate")
+    workflow.add_edge("retrieve", "generate")
     workflow.add_edge("generate", "execute")
-
-    def check_error(state):
-        if state['error'] and state['retries'] < 3:
-            return "reflect"
-        return END
-
-    workflow.add_conditional_edges("execute", check_error, {"reflect": "reflect", END: END})
+    
+    def check(state): return "reflect" if state['error'] and state['retries'] < 3 else END
+    workflow.add_conditional_edges("execute", check)
     workflow.add_edge("reflect", "execute")
-
+    
     return workflow.compile()

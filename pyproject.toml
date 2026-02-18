@@ -1,0 +1,21 @@
+[project]
+name = "neurosql"
+version = "1.0.0"
+description = "Agentic Text-to-SQL System using LangGraph and AWS Bedrock"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain",
+    "langchain-aws",
+    "langchain-community",
+    "langgraph",
+    "streamlit",
+    "pandas",
+    "sqlalchemy",
+    "networkx",
+    "chromadb",
+    "rank_bm25",
+    "sentence-transformers",
+    "mcp",
+    "boto3",
+    "pydantic-settings"
+]

@@ -1,43 +1,45 @@
 from langchain_chroma import Chroma
 from langchain_community.retrievers import BM25Retriever
 from langchain.retrievers import EnsembleRetriever
-from langchain_aws import BedrockEmbeddings
 from sentence_transformers import CrossEncoder
-from src.config import settings
+from src.logger import setup_logger
+
+logger = setup_logger(__name__)
 
 class HybridRetriever:
-    def __init__(self, texts, metadatas=None):
-        # 1. Embeddings for Vector Search
-        self.embeddings = BedrockEmbeddings(
-            region_name=settings.AWS_DEFAULT_REGION,
-            model_id="amazon.titan-embed-text-v1" 
-        )
+    def __init__(self, vectorstore, texts, metadatas=None):
+        self.texts = texts
+        self.metadatas = metadatas
         
-        # 2. Vector Store
-        self.vectorstore = Chroma.from_texts(texts, self.embeddings, metadatas=metadatas)
-        self.vec_retriever = self.vectorstore.as_retriever(search_kwargs={"k": 5})
+        # 1. Vector Retriever
+        self.vec_retriever = vectorstore.as_retriever(search_kwargs={"k": 10})
         
-        # 3. BM25 (Keyword) Retriever
+        # 2. BM25 Retriever
         self.bm25_retriever = BM25Retriever.from_texts(texts, metadatas=metadatas)
-        self.bm25_retriever.k = 5
+        self.bm25_retriever.k = 10
         
-        # 4. Ensemble
+        # 3. Ensemble
         self.ensemble = EnsembleRetriever(
             retrievers=[self.bm25_retriever, self.vec_retriever],
-            weights=[0.4, 0.6]
+            weights=[0.5, 0.5]
         )
         
-        # 5. Cross Encoder (Re-ranker)
-        self.reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
+        # 4. Cross-Encoder
+        try:
+            self.reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
+        except Exception as e:
+            logger.warning(f"CrossEncoder failed: {e}. Using Ensemble only.")
+            self.reranker = None
 
     def search(self, query, top_k=3):
         # A. Broad Retrieval
         docs = self.ensemble.invoke(query)
         
+        if not self.reranker:
+            return docs[:top_k]
+            
         # B. Re-ranking
         pairs = [[query, doc.page_content] for doc in docs]
         scores = self.reranker.predict(pairs)
-        
-        # Sort and return top_k
-        sorted_docs = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)
-        return [doc.page_content for _, doc in sorted_docs[:top_k]]
+        scored_docs = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)
+        return [doc for _, doc in scored_docs[:top_k]]
